@@ -1,28 +1,31 @@
 """
-Interview V2  -  gemini-3.5-transcribe-live (STT) + gemini-3.6-flash (LLM)
+Interview V2  -  Gemini Live (STT) + Gemini / OpenAI GPT (LLM)
 ===========================================================================
 Pipeline:
   1. Browser audio  ->  gemini-3.5-transcribe-live  ->  live transcript on HUD
   2. Silence detected (1.5s no new chunks) OR turn_complete
-                    ->  gemini-3.6-flash (thinking)  ->  detailed answer streamed to HUD
+                    ->  configured LLM (Gemini or OpenAI GPT)  ->  detailed answer streamed to HUD
 """
 import asyncio
 import json
 import traceback
 import os
 import base64
+from typing import Optional
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
-from google import genai
-from google.genai import types
 from dotenv import load_dotenv
+from google.genai import types
 
 from services.session_store import session_store
+from services.llm_service import get_gemini_client, resolve_llm_target, stream_llm_response
 from config import (
-    GEMINI_API_KEY,
     COPILOT_SYSTEM_INSTRUCTION,
     SYSTEM_INSTRUCTION,
     SEND_SAMPLE_RATE,
+    LLM_PROVIDER,
+    LLM_MODEL,
+    OPENAI_LLM_MODEL,
 )
 
 load_dotenv()
@@ -30,14 +33,16 @@ load_dotenv()
 router = APIRouter()
 
 STT_MODEL = os.environ.get("STT_MODEL", "gemini-3.5-transcribe-live")
-LLM_MODEL = os.environ.get("LLM_MODEL", "gemini-3.6-flash")
 SILENCE_SECONDS = float(os.environ.get("SILENCE_SECONDS", "0.6"))
+ACTIVE_LLM_PROVIDER, ACTIVE_LLM_MODEL = resolve_llm_target(
+    provider=LLM_PROVIDER,
+    model=LLM_MODEL,
+    openai_model=OPENAI_LLM_MODEL,
+)
 
-print(f"[InterviewV2] STT={STT_MODEL} | LLM={LLM_MODEL} | silence={SILENCE_SECONDS}s ({int(SILENCE_SECONDS*1000)}ms)")
-
-client = genai.Client(
-    http_options={"api_version": "v1beta"},
-    api_key=GEMINI_API_KEY,
+print(
+    f"[InterviewV2] STT={STT_MODEL} | LLM={ACTIVE_LLM_PROVIDER}:{ACTIVE_LLM_MODEL} | "
+    f"silence={SILENCE_SECONDS}s ({int(SILENCE_SECONDS*1000)}ms)"
 )
 
 
@@ -48,20 +53,17 @@ def _build_stt_config():
     )
 
 
-async def _generate_answer(system_prompt: str, contents: list):
+async def _generate_answer(system_prompt: str, messages: list[dict]):
     """Stream answer chunks immediately as they are generated with multi-turn history."""
-    gen_config = types.GenerateContentConfig(
-        system_instruction=system_prompt,
+    async for chunk in stream_llm_response(
+        system_prompt=system_prompt,
+        messages=messages,
+        provider=ACTIVE_LLM_PROVIDER,
+        model=ACTIVE_LLM_MODEL,
+        openai_model=OPENAI_LLM_MODEL,
         temperature=0.7,
-    )
-    response_stream = await client.aio.models.generate_content_stream(
-        model=LLM_MODEL,
-        contents=contents,
-        config=gen_config,
-    )
-    async for chunk in response_stream:
-        if chunk.text:
-            yield chunk.text
+    ):
+        yield chunk
 
 
 @router.websocket("/interview/v2/{session_id}")
@@ -113,26 +115,30 @@ async def interview_v2_websocket(websocket: WebSocket, session_id: str):
     state = {
         "transcript": "",       # accumulates STT chunks for the current turn
         "timer": None,          # asyncio Task for the silence countdown
-        "history": [],          # list[types.Content] for full multi-turn conversational context
+        "history": [],          # list[dict] for provider-neutral multi-turn conversational context
     }
 
-    async def _run_llm(transcript: str, image_part: types.Part | None = None):
+    async def _run_llm(
+        transcript: str,
+        image_bytes: Optional[bytes] = None,
+        mime_type: str = "image/jpeg",
+    ):
         """Send transcript and optional screen capture image to LLM and stream the answer to HUD."""
         async with llm_lock:
             try:
-                print(f"[InterviewV2] LLM <- {transcript[:80]}..." + (" [WITH SCREEN IMAGE]" if image_part else ""))
+                print(
+                    f"[InterviewV2] LLM ({ACTIVE_LLM_PROVIDER}:{ACTIVE_LLM_MODEL}) <- "
+                    f"{transcript[:80]}..." + (" [WITH SCREEN IMAGE]" if image_bytes else "")
+                )
                 await send_ws({"type": "status", "status": "thinking"})
 
-                # Build message parts (image prepended if present)
-                parts = []
-                if image_part:
-                    parts.append(image_part)
-                parts.append(types.Part.from_text(text=transcript))
-
                 # Append user turn to history
-                state["history"].append(
-                    types.Content(role="user", parts=parts)
-                )
+                state["history"].append({
+                    "role": "user",
+                    "text": transcript,
+                    "image_bytes": image_bytes,
+                    "mime_type": mime_type,
+                })
 
                 first_chunk = True
                 full = ""
@@ -149,9 +155,7 @@ async def interview_v2_websocket(websocket: WebSocket, session_id: str):
 
                 # Append model response to history
                 if full:
-                    state["history"].append(
-                        types.Content(role="model", parts=[types.Part.from_text(text=full)])
-                    )
+                    state["history"].append({"role": "assistant", "text": full})
 
                 session_store.update_session_text(session_id, full)
                 await send_ws({"type": "audio_end"})
@@ -262,8 +266,7 @@ async def interview_v2_websocket(websocket: WebSocket, session_id: str):
 
                         try:
                             image_bytes = base64.b64decode(image_b64)
-                            image_part = types.Part.from_bytes(data=image_bytes, mime_type=mime_type)
-                            asyncio.create_task(_run_llm(prompt_text, image_part))
+                            asyncio.create_task(_run_llm(prompt_text, image_bytes=image_bytes, mime_type=mime_type))
                         except Exception as img_err:
                             print(f"[InterviewV2] Image decode error: {img_err}")
                             await send_ws({
@@ -295,7 +298,7 @@ async def interview_v2_websocket(websocket: WebSocket, session_id: str):
         while not shutdown_event.is_set():
             try:
                 print(f"[InterviewV2] Connecting to {STT_MODEL}...")
-                async with client.aio.live.connect(model=STT_MODEL, config=stt_config) as stt_session:
+                async with get_gemini_client().aio.live.connect(model=STT_MODEL, config=stt_config) as stt_session:
                     print("[InterviewV2] STT connected and ready")
                     await send_ws({"type": "status", "status": "ready"})
                     reconnect_delay = 1.0  # reset backoff on successful connect

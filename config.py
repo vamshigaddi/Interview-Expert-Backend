@@ -6,6 +6,12 @@ load_dotenv()
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "models/gemini-3.8-live")
 THINKING_LEVEL = os.environ.get("THINKING_LEVEL", "LOW")  # Options: "LOW", "HIGH"
+OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")
+OPENAI_LLM_MODEL = os.environ.get("OPENAI_LLM_MODEL", "gpt-6-luna")
+LLM_PROVIDER = os.environ.get("LLM_PROVIDER", "").strip().lower()  # "", "gemini", or "openai"
+LLM_MODEL = os.environ.get("LLM_MODEL", "gemini-3.6-flash")
+SCREEN_PROVIDER = os.environ.get("SCREEN_PROVIDER", "").strip().lower()  # "", "gemini", or "openai"
+SCREEN_MODEL = os.environ.get("SCREEN_MODEL", "gemini-3.8-flash")
 UPLOAD_DIR = os.path.join(os.path.dirname(__file__), "uploads")
 MAX_FILE_SIZE_MB = 10
 

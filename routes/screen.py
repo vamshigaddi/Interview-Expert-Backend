@@ -6,27 +6,29 @@ from typing import Optional
 
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
-from google import genai
-from google.genai import types
 from pydantic import BaseModel
 
+from config import (
+    GEMINI_API_KEY,
+    LLM_PROVIDER,
+    OPENAI_API_KEY,
+    OPENAI_LLM_MODEL,
+    SCREEN_MODEL,
+    SCREEN_PROVIDER,
+)
+from services.llm_service import resolve_llm_target, stream_llm_response
 from services.session_store import session_store
 
 router = APIRouter()
 
-# Live models (e.g. gemini-3.8-live) only work over the bidirectional Live API,
-# so screen analysis uses a standard multimodal model with the SAME API key.
-SCREEN_MODEL = os.environ.get("SCREEN_MODEL", "gemini-3.8-flash")
-print(f"[Screen] Vision model: {SCREEN_MODEL}")
-
-_client: Optional[genai.Client] = None
-
-
-def _get_client() -> genai.Client:
-    global _client
-    if _client is None:
-        _client = genai.Client(api_key=os.environ.get("GEMINI_API_KEY"))
-    return _client
+_explicit_screen_model = os.environ.get("SCREEN_MODEL")
+_effective_screen_provider = SCREEN_PROVIDER or ("" if _explicit_screen_model else LLM_PROVIDER)
+ACTIVE_SCREEN_PROVIDER, ACTIVE_SCREEN_MODEL = resolve_llm_target(
+    provider=_effective_screen_provider,
+    model=SCREEN_MODEL,
+    openai_model=OPENAI_LLM_MODEL,
+)
+print(f"[Screen] Vision model: {ACTIVE_SCREEN_PROVIDER}:{ACTIVE_SCREEN_MODEL}")
 
 
 MODE_PROMPTS = {
@@ -82,7 +84,9 @@ def _sse(payload) -> str:
 
 @router.post("/interview/analyse-screen")
 async def analyse_screen(body: ScreenAnalyseRequest):
-    if not os.environ.get("GEMINI_API_KEY"):
+    if ACTIVE_SCREEN_PROVIDER == "openai" and not OPENAI_API_KEY:
+        raise HTTPException(status_code=500, detail="OPENAI_API_KEY is not configured on the server")
+    if ACTIVE_SCREEN_PROVIDER == "gemini" and not GEMINI_API_KEY:
         raise HTTPException(status_code=500, detail="GEMINI_API_KEY is not configured on the server")
 
     raw = body.image_base64
@@ -100,28 +104,27 @@ async def analyse_screen(body: ScreenAnalyseRequest):
             resume_text = session.get("resume_text", "") or ""
 
     prompt = MODE_PROMPTS.get(body.mode, MODE_PROMPTS["general"])
-    config = types.GenerateContentConfig(
-        system_instruction=BASE_INSTRUCTION.format(resume_text=resume_text),
-        temperature=0.3,
-        max_output_tokens=8192,
-    )
-    contents = [
-        types.Content(
-            role="user",
-            parts=[
-                types.Part.from_bytes(data=image_bytes, mime_type=body.mime_type),
-                types.Part.from_text(text=prompt),
-            ],
-        )
+    system_instruction = BASE_INSTRUCTION.format(resume_text=resume_text)
+    messages = [
+        {
+            "role": "user",
+            "text": prompt,
+            "image_bytes": image_bytes,
+            "mime_type": body.mime_type,
+        }
     ]
 
     async def event_stream():
         try:
-            stream = await _get_client().aio.models.generate_content_stream(
-                model=SCREEN_MODEL, contents=contents, config=config
-            )
-            async for chunk in stream:
-                text = getattr(chunk, "text", None)
+            async for text in stream_llm_response(
+                system_prompt=system_instruction,
+                messages=messages,
+                provider=ACTIVE_SCREEN_PROVIDER,
+                model=ACTIVE_SCREEN_MODEL,
+                openai_model=OPENAI_LLM_MODEL,
+                temperature=0.3,
+                max_output_tokens=8192,
+            ):
                 if text:
                     yield _sse({"text": text})
             yield "data: [DONE]\n\n"
